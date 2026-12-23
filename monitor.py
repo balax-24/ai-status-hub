@@ -203,6 +203,20 @@ def _incident_is_active(incident: Dict[str, Any]) -> bool:
     return True
 
 
+def _latest_active_incident(incidents: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    dict_incidents = [inc for inc in incidents if isinstance(inc, dict)]
+    if not dict_incidents:
+        return None
+    latest_ts = None
+    latest_inc = dict_incidents[0]
+    for inc in dict_incidents:
+        dt = parse_datetime(inc.get("updated_at"))
+        if dt and (latest_ts is None or dt > latest_ts):
+            latest_ts = dt
+            latest_inc = inc
+    return latest_inc
+
+
 def _normalize_status_from_feed_text(text: str) -> str:
     t = (text or "").lower()
     if "major outage" in t or "service disruption" in t or "outage" in t:
@@ -270,16 +284,8 @@ def parse_statuspage_service(raw: bytes, config: ServiceConfig, sample_time: dat
     page = data.get("page") or {}
     source_time = page.get("updated_at")
     reported = parse_datetime(source_time) is not None
-    latest_link = None
-    if incidents:
-        latest_ts = None
-        latest_inc = incidents[0]
-        for inc in incidents:
-            dt = parse_datetime(inc.get("updated_at"))
-            if dt and (latest_ts is None or dt > latest_ts):
-                latest_ts = dt
-                latest_inc = inc
-        latest_link = latest_inc.get("url") or latest_inc.get("shortlink")
+    latest_inc = _latest_active_incident(incidents)
+    latest_link = (latest_inc.get("url") or latest_inc.get("shortlink")) if latest_inc else None
 
     return CheckResult(
         service=page.get("name") or config.name,
@@ -1299,10 +1305,11 @@ def render_public_page(last_run_path: Path, public_dir: Path) -> None:
         source_error = str(item.get("error") or "")
         incidents = item.get("active_incidents") if isinstance(item.get("active_incidents"), list) else []
         components = item.get("components") if isinstance(item.get("components"), list) else []
-        first_incident = incidents[0] if incidents and isinstance(incidents[0], dict) else {}
-        if first_incident:
-            incident_label_en = _incident_name(first_incident)
+        latest_incident = _latest_active_incident(incidents) or {}
+        if latest_incident:
+            incident_label_en = _incident_name(latest_incident)
             incident_label_zh = incident_label_en
+            incident_link = str(latest_incident.get("url") or latest_incident.get("shortlink") or "")
         elif source_error:
             incident_label_en = f"Official source error: {source_error}"
             incident_label_zh = f"官方源错误：{source_error}"

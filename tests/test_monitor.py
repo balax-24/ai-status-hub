@@ -153,6 +153,91 @@ class MonitorParserTests(unittest.TestCase):
         self.assertEqual(result.level, "critical")
         self.assertEqual(result.latest_incident_link, "https://example.com/inc-1")
 
+    def test_dashboard_incident_title_and_link_stay_aligned(self) -> None:
+        from dataclasses import asdict
+
+        older = {
+            "id": "inc-old",
+            "name": "Older outage",
+            "status": "investigating",
+            "impact": "minor",
+            "created_at": "2026-02-01T00:00:00Z",
+            "updated_at": "2026-02-01T12:00:00Z",
+            "shortlink": "https://example.com/old",
+        }
+        newer = {
+            "id": "inc-new",
+            "name": "Newer outage",
+            "status": "identified",
+            "impact": "major",
+            "created_at": "2026-02-02T00:00:00Z",
+            "updated_at": "2026-02-02T12:00:00Z",
+            "shortlink": "https://example.com/new",
+        }
+        newer_no_link = {k: v for k, v in newer.items() if k != "shortlink"}
+
+        for ordered in ([older, newer], [newer, older]):
+            payload = {
+                "page": {"name": "Claude", "updated_at": "2026-02-02T12:05:00Z"},
+                "status": {"indicator": "none"},
+                "components": [],
+                "incidents": ordered,
+            }
+            parsed = parse_statuspage_service(
+                json.dumps(payload).encode(), service("Claude"), SAMPLE_TIME
+            )
+            self.assertEqual(parsed.level, "critical")
+            self.assertEqual(len(parsed.active_incidents), 2)
+            self.assertEqual(parsed.latest_incident_link, "https://example.com/new")
+
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                snapshot = root / "snapshot.json"
+                snapshot.write_text(json.dumps({"services": [asdict(parsed)], "alerts": []}))
+                render_public_page(snapshot, root / "public")
+                page = (root / "public/index.html").read_text()
+                self.assertIn("Newer outage", page)
+                self.assertIn('href="https://example.com/new"', page)
+                self.assertIn("Older outage", page)  # full incident table preserved
+
+        no_link_payload = {
+            "page": {"name": "Claude", "updated_at": "2026-02-02T12:05:00Z"},
+            "status": {"indicator": "none"},
+            "components": [],
+            "incidents": [older, newer_no_link],
+        }
+        no_link_parsed = parse_statuspage_service(
+            json.dumps(no_link_payload).encode(), service("Claude"), SAMPLE_TIME
+        )
+        self.assertIsNone(no_link_parsed.latest_incident_link)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            snapshot = root / "snapshot.json"
+            snapshot.write_text(json.dumps({"services": [asdict(no_link_parsed)], "alerts": []}))
+            render_public_page(snapshot, root / "public")
+            page = (root / "public/index.html").read_text()
+            self.assertIn("Newer outage", page)
+            self.assertNotIn("Incident link", page)
+
+        empty_payload = {
+            "page": {"name": "Claude", "updated_at": "2026-02-02T12:05:00Z"},
+            "status": {"indicator": "none"},
+            "components": [],
+            "incidents": [],
+        }
+        empty_parsed = parse_statuspage_service(
+            json.dumps(empty_payload).encode(), service("Claude"), SAMPLE_TIME
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            snapshot = root / "snapshot.json"
+            snapshot.write_text(json.dumps({"services": [asdict(empty_parsed)], "alerts": []}))
+            render_public_page(snapshot, root / "public")
+            page = (root / "public/index.html").read_text()
+            self.assertIn("No active incident reported", page)
+            self.assertIn("暂无进行中事件", page)
+            self.assertNotIn("Incident link", page)
+
     def test_gemini_filter_only_keeps_gemini_incidents(self) -> None:
         payload = [
             {
