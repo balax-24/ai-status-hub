@@ -153,6 +153,43 @@ class MonitorParserTests(unittest.TestCase):
         self.assertEqual(result.level, "critical")
         self.assertEqual(result.latest_incident_link, "https://example.com/inc-1")
 
+    def test_statuspage_excludes_timestamp_resolved_incident_without_status(self) -> None:
+        resolved_payload = {
+            "page": {"name": "Claude", "updated_at": "2026-06-19T01:00:00Z"},
+            "status": {"indicator": "none"},
+            "components": [],
+            "incidents": [
+                {
+                    "id": "inc-resolved-ts",
+                    "name": "Recovered API outage",
+                    "impact": "major",
+                    "created_at": "2026-06-19T00:00:00Z",
+                    "updated_at": "2026-06-19T00:45:00Z",
+                    "resolved_at": "2026-06-19T00:45:00Z",
+                    "shortlink": "https://example.com/inc-resolved-ts",
+                }
+            ],
+        }
+        resolved_result = parse_statuspage_service(
+            json.dumps(resolved_payload).encode(), service("Claude"), SAMPLE_TIME
+        )
+        self.assertEqual(resolved_result.level, "ok")
+        self.assertEqual(resolved_result.active_incidents, [])
+        self.assertIsNone(resolved_result.latest_incident_link)
+
+        component_payload = {
+            "page": {"name": "Claude", "updated_at": "2026-06-19T01:00:00Z"},
+            "status": {"indicator": "none"},
+            "components": [{"name": "API", "status": "major_outage"}],
+            "incidents": resolved_payload["incidents"],
+        }
+        component_result = parse_statuspage_service(
+            json.dumps(component_payload).encode(), service("Claude"), SAMPLE_TIME
+        )
+        self.assertEqual(component_result.level, "critical")
+        self.assertEqual(component_result.active_incidents, [])
+        self.assertIsNone(component_result.latest_incident_link)
+
     def test_gemini_filter_only_keeps_gemini_incidents(self) -> None:
         payload = [
             {
