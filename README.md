@@ -64,6 +64,8 @@ curl -s https://study8677.github.io/ai-status-hub/last_run.json \
 | Grok | https://status.x.ai/feed.xml | xAI RSS + 页面回退 | 页面被 Cloudflare 拦截时，以 RSS 作为主要机器可读源。 |
 | AWS | https://health.aws.amazon.com/public/currentevents | AWS public health JSON | 全量 AWS public current events；响应为 UTF-16 JSON，事件时间来自 `event_log`。 |
 
+Statuspage 使用 `services.json` 中的服务名称记录采样和告警状态，包括抓取失败时。升级前如果上游页面名称与配置不同，旧采样和告警历史会保留原名称，后续计数从配置名称对应的状态继续。旧名称下的告警状态不会自动迁移。
+
 ## 自托管
 
 Fork 后只需要 GitHub Actions + Pages：

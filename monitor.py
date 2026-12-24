@@ -11,6 +11,7 @@ import ssl
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
@@ -193,6 +194,17 @@ def _coerce_list(value: Any) -> List[Dict[str, Any]]:
     return [x for x in value if isinstance(x, dict)]
 
 
+def _require_incident_collection(value: Any, provider: str) -> List[Dict[str, Any]]:
+    # An explicit empty array is a valid healthy feed. Unsupported shapes
+    # and nonempty arrays with no records must reach the unknown-source path.
+    if not isinstance(value, list):
+        raise ValueError(f"{provider} incident collection must be an array")
+    records = _coerce_list(value)
+    if value and not records:
+        raise ValueError(f"{provider} incident collection contains no usable records")
+    return records
+
+
 def _incident_is_active(incident: Dict[str, Any]) -> bool:
     ended = incident.get("resolved_at") or incident.get("end") or incident.get("resolved") or incident.get("closed_at")
     if ended:
@@ -221,7 +233,7 @@ def _normalize_status_from_feed_text(text: str) -> str:
     t = (text or "").lower()
     if "major outage" in t or "service disruption" in t or "outage" in t:
         return "critical"
-    if "degraded" in t or "intermittent" in t or "incident" in t:
+    if "degraded" in t or "intermittent" in t or "incident" in t or "error" in t:
         return "warn"
     return "ok"
 
@@ -288,7 +300,7 @@ def parse_statuspage_service(raw: bytes, config: ServiceConfig, sample_time: dat
     latest_link = (latest_inc.get("url") or latest_inc.get("shortlink") or latest_inc.get("link")) if latest_inc else None
 
     return CheckResult(
-        service=page.get("name") or config.name,
+        service=config.name,
         time=utciso(sample_time),
         overall_status=indicator,
         components=_unique_components(components),
@@ -306,11 +318,11 @@ def parse_statuspage_service(raw: bytes, config: ServiceConfig, sample_time: dat
 def parse_gemini_service(raw: bytes, config: ServiceConfig, sample_time: datetime) -> CheckResult:
     data = read_json(raw)
     if isinstance(data, dict):
-        incidents = _coerce_list(data.get("incidents"))
+        incidents = _require_incident_collection(data.get("incidents"), "Gemini")
         service_updated_at = data.get("updated_at")
         source = data.get("summary", {})
     else:
-        incidents = _coerce_list(data)
+        incidents = _require_incident_collection(data, "Gemini")
         service_updated_at = None
         source = {}
 
@@ -343,14 +355,15 @@ def parse_gemini_service(raw: bytes, config: ServiceConfig, sample_time: datetim
         if status_impact in {"service_disruption", "service_outage"} or severity in {"high", "critical", "major"}:
             derived_level = "critical"
 
+        uri = incident.get("uri")
         relevant.append(
             {
-                "id": incident.get("uri") or incident.get("id"),
+                "id": uri or incident.get("id"),
                 "name": incident.get("name"),
                 "status": status_impact or severity or "service_disruption",
                 "impact": incident.get("severity") or incident.get("status_impact"),
                 "product_scope": products,
-                "link": incident.get("uri"),
+                "link": urllib.parse.urljoin(config.source_url, uri) if isinstance(uri, str) and uri else None,
                 "started_at": incident.get("begin"),
                 "updated_at": incident.get("modified") or incident.get("begin"),
                 "level": derived_level,
@@ -381,11 +394,19 @@ def parse_gemini_service(raw: bytes, config: ServiceConfig, sample_time: datetim
         for product in incident.get("product_scope") or []:
             components.append({"name": str(product), "status": incident.get("level")})
 
-    updated_at = source.get("updated_at") if isinstance(source.get("updated_at"), str) else (
-        service_updated_at
-        if isinstance(service_updated_at, str)
-        else (latest_dt.isoformat().replace("+00:00", "Z") if latest_dt else utciso(sample_time))
-    )
+    source_updated_at = source.get("updated_at")
+    if isinstance(source_updated_at, str) and source_updated_at.strip():
+        updated_at = source_updated_at
+        reported = True
+    elif isinstance(service_updated_at, str) and service_updated_at.strip():
+        updated_at = service_updated_at
+        reported = True
+    elif latest_dt:
+        updated_at = latest_dt.isoformat().replace("+00:00", "Z")
+        reported = True
+    else:
+        updated_at = utciso(sample_time)
+        reported = False
 
     return CheckResult(
         service=config.name,
@@ -396,6 +417,7 @@ def parse_gemini_service(raw: bytes, config: ServiceConfig, sample_time: datetim
         raw_score=score_from_level(overall_level),
         confidence=0.95,
         updated_at=updated_at,
+        updated_at_from_source=reported,
         source_url=config.source_url,
         level=overall_level,
         latest_incident_link=latest_link,
@@ -459,13 +481,15 @@ def _parse_grok_feed(feed_raw: Optional[bytes]) -> tuple[List[Dict[str, Any]], O
             or "status: resolved" in text
             or "severity: available" in text
         )
-        if not is_resolved and ("incident" in text or "outage" in text or "error" in text):
-            derived = _normalize_status_from_feed_text(text)
+        if is_resolved:
+            continue
+        derived = _normalize_status_from_feed_text(text)
+        if derived != "ok":
             incidents.append(
                 {
                     "id": guid,
                     "name": title,
-                    "status": "critical" if derived == "critical" else "warn",
+                    "status": derived,
                     "severity": derived,
                     "link": link,
                     "updated_at": published.isoformat().replace("+00:00", "Z") if published else None,
@@ -536,38 +560,44 @@ def parse_grok_service(
 
 
 def _epoch_to_datetime(value: Any) -> Optional[datetime]:
-    if value in (None, ""):
+    if value in (None, "") or isinstance(value, bool):
         return None
     try:
         return datetime.fromtimestamp(int(value), tz=timezone.utc)
-    except Exception:
+    except (TypeError, ValueError, OverflowError, OSError):
         return None
 
 
+_AWS_AI_KEYWORDS = (
+    "bedrock",
+    "sagemaker",
+    "amazon q",
+    "codewhisperer",
+    "comprehend",
+    "rekognition",
+    "polly",
+    "transcribe",
+    "translate",
+    "textract",
+    "lex",
+    "kendra",
+    "personalize",
+    "forecast",
+)
+# Whole words only, so "lex" matches "Amazon Lex" but not "complex" or "flexible".
+_AWS_AI_PATTERN = re.compile(
+    r"\b(?:" + "|".join(re.escape(keyword) for keyword in _AWS_AI_KEYWORDS) + r")\b"
+)
+
+
 def _is_aws_ai_service(service_name: str, summary: str) -> bool:
-    service_lower = service_name.lower()
-    summary_lower = summary.lower()
-    ai_keywords = [
-        "bedrock",
-        "sagemaker",
-        "amazon q",
-        "codewhisperer",
-        "comprehend",
-        "rekognition",
-        "polly",
-        "transcribe",
-        "translate",
-        "textract",
-        "lex",
-        "kendra",
-        "personalize",
-        "forecast",
-    ]
-    return any(keyword in service_lower or keyword in summary_lower for keyword in ai_keywords)
+    return bool(
+        _AWS_AI_PATTERN.search(service_name.lower()) or _AWS_AI_PATTERN.search(summary.lower())
+    )
 
 
 def _aws_status_to_text(status: Any) -> str:
-    status_str = str(status or "")
+    status_str = "" if status is None else str(status)
     if status_str == "0":
         return "resolved"
     elif status_str == "1":
@@ -586,7 +616,7 @@ def _aws_status_to_text(status: Any) -> str:
 
 def parse_aws_service(raw: bytes, config: ServiceConfig, sample_time: datetime) -> CheckResult:
     data = read_json(raw)
-    events = _coerce_list(data)
+    events = _require_incident_collection(data, "AWS")
     active_events = []
     stale_cutoff_days = 30
 
@@ -600,15 +630,19 @@ def parse_aws_service(raw: bytes, config: ServiceConfig, sample_time: datetime) 
         summary = str(event.get("summary") or "")
         region = event.get("region_name")
         service_name = event.get("service_name") or event.get("service") or "AWS Service"
-        event_status = event.get("status")
-        status_text = str(event_status or "").lower()
+        status_text = _aws_status_to_text(event.get("status"))
+        if status_text.lower() == "resolved":
+            continue
         logs = _coerce_list(event.get("event_log"))
-        latest_log = max(
-            logs,
-            key=lambda item: int(item.get("timestamp") or 0),
-            default={},
-        )
-        updated_at_dt = _epoch_to_datetime(latest_log.get("timestamp")) or _epoch_to_datetime(event.get("date"))
+        # Keep the first message if there is no dated log to order by.
+        latest_log = logs[0] if logs else {}
+        latest_log_date = None
+        for log in logs:
+            log_date = _epoch_to_datetime(log.get("timestamp"))
+            if log_date is not None and (latest_log_date is None or log_date > latest_log_date):
+                latest_log = log
+                latest_log_date = log_date
+        updated_at_dt = latest_log_date or _epoch_to_datetime(event.get("date"))
 
         if updated_at_dt and (sample_time - updated_at_dt).days > stale_cutoff_days:
             continue
@@ -617,18 +651,16 @@ def parse_aws_service(raw: bytes, config: ServiceConfig, sample_time: datetime) 
             continue
 
         severity = "warn"
-        if status_text == "3":
+        if "critical" in status_text.lower():
             severity = "critical"
         if any(token in summary.lower() for token in ["outage", "disruption", "unavailable"]):
-            severity = "critical"
-        if status_text and status_text not in {"0", "1", "2", "3", "4", "5"} and "critical" in status_text:
             severity = "critical"
 
         active_events.append(
             {
                 "id": event.get("arn"),
                 "name": f"{service_name} / {region}" if region else service_name,
-                "status": _aws_status_to_text(event_status),
+                "status": status_text,
                 "summary": summary,
                 "updated_at": updated_at_dt.isoformat().replace("+00:00", "Z") if updated_at_dt else None,
                 "link": None,
@@ -1978,7 +2010,7 @@ def run_once(store: Store, config_path: Path, output_dir: Path, public_dir: Path
                 error=str(exc),
             )
 
-        if config.kind == "statuspage" and result.error is not None:
+        if config.kind in ("statuspage", "gemini") and result.error is not None:
             result.updated_at = result.time
             result.updated_at_from_source = False
         if result.level == "unknown":
