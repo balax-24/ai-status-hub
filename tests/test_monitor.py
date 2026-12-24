@@ -19,6 +19,7 @@ from monitor import (
     parse_statuspage_service,
     render_public_page,
     run_report,
+    utciso,
     write_last_run,
 )
 
@@ -1267,7 +1268,6 @@ class MonitorParserTests(unittest.TestCase):
                     self.assertFalse(default.exists())
 
 
-
     def test_dashboard_card_preserves_incident_link_field(self) -> None:
         gemini_item = {
             "service": "Gemini",
@@ -1303,6 +1303,7 @@ class MonitorParserTests(unittest.TestCase):
             card_html = html[start:end]
             self.assertIn("Gemini latency spike", card_html)
             self.assertIn('href="https://example.com/gemini-inc"', card_html)
+
 
 if __name__ == "__main__":
     unittest.main()
