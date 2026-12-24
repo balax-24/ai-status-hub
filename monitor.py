@@ -285,7 +285,7 @@ def parse_statuspage_service(raw: bytes, config: ServiceConfig, sample_time: dat
     source_time = page.get("updated_at")
     reported = parse_datetime(source_time) is not None
     latest_inc = _latest_active_incident(incidents)
-    latest_link = (latest_inc.get("url") or latest_inc.get("shortlink")) if latest_inc else None
+    latest_link = (latest_inc.get("url") or latest_inc.get("shortlink") or latest_inc.get("link")) if latest_inc else None
 
     return CheckResult(
         service=page.get("name") or config.name,
@@ -1309,7 +1309,7 @@ def render_public_page(last_run_path: Path, public_dir: Path) -> None:
         if latest_incident:
             incident_label_en = _incident_name(latest_incident)
             incident_label_zh = incident_label_en
-            incident_link = str(latest_incident.get("url") or latest_incident.get("shortlink") or "")
+            incident_link = str(latest_incident.get("url") or latest_incident.get("shortlink") or latest_incident.get("link") or "")
         elif source_error:
             incident_label_en = f"Official source error: {source_error}"
             incident_label_zh = f"官方源错误：{source_error}"

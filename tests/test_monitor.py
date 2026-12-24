@@ -903,5 +903,42 @@ class MonitorParserTests(unittest.TestCase):
                     self.assertFalse(default.exists())
 
 
+
+    def test_dashboard_card_preserves_incident_link_field(self) -> None:
+        gemini_item = {
+            "service": "Gemini",
+            "level": "warn",
+            "overall_status": "degraded",
+            "time": utciso(SAMPLE_TIME),
+            "updated_at": utciso(SAMPLE_TIME),
+            "updated_at_from_source": True,
+            "confidence": 0.9,
+            "anomaly_seconds": 120,
+            "latest_incident_link": "https://example.com/gemini-inc",
+            "active_incidents": [
+                {
+                    "id": "gem-1",
+                    "name": "Gemini latency spike",
+                    "status": "active",
+                    "impact": "minor",
+                    "updated_at": "2026-02-02T12:00:00Z",
+                    "link": "https://example.com/gemini-inc",
+                }
+            ],
+            "components": [],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            snapshot = root / "snapshot.json"
+            snapshot.write_text(json.dumps({"services": [gemini_item], "alerts": []}))
+            out = root / "public"
+            render_public_page(snapshot, out)
+            html = (out / "index.html").read_text(encoding="utf-8")
+            start = html.index("<h2>Gemini</h2>")
+            end = html.index("</article>", start)
+            card_html = html[start:end]
+            self.assertIn("Gemini latency spike", card_html)
+            self.assertIn('href="https://example.com/gemini-inc"', card_html)
+
 if __name__ == "__main__":
     unittest.main()
